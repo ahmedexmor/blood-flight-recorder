@@ -1,0 +1,5 @@
+Package {
+    name: "blood_flight_recorder",
+    entry: "blood_flight_recorder.main",
+    deps: [Dep { name: "verify", source: .Blood }],
+}

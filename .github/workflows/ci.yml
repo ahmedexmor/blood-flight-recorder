@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  blood-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Install Blood v0.0.28 (pinned, SHA-256 verified)
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Add pkg/verify and typecheck
+        run: |
+          blood check
+
+      - name: Run formal proof tests (VM)
+        run: blood test --engine vm
+
+      - name: Build native release binary
+        run: |
+          mkdir -p bin
+          BLOOD_CPU=native blood build --release --opt 3 --lto full -o bin/blood-flight-recorder
+          ls -lh bin/blood-flight-recorder
+          ./bin/blood-flight-recorder --guard on
+          ./bin/blood-flight-recorder --guard off

@@ -1,0 +1,310 @@
+namespace blood_flight_recorder
+
+// ---------------------------------------------------------------------------
+// Scenario 1: Double-Charge on Tool Timeout (linear permit + BFS invariant)
+// ---------------------------------------------------------------------------
+
+/// Linear single-use payment permit: Blood refuses to compile if dropped
+/// without consuming or if used twice (compile-time idempotency token).
+pub linear struct ChargePermit {
+    pub tx_id: u64,
+}
+
+/// Consumes a `ChargePermit` exactly once to authorize a simulated charge.
+pub fn consume_permit(move p: ChargePermit) -> u64 {
+    let ChargePermit { tx_id } = move p
+    tx_id
+}
+
+@derive(Copy, Eq, Ord, Hash, verify.Statechart)
+pub enum ChargePhase { Idle, Calling, TimedOut, Settled, DoubleCharged }
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct ChargeState {
+    pub phase: ChargePhase,
+    pub charges: u8,
+    pub permit_used: bool,
+    pub retries: u8,
+}
+
+@derive(Copy, Eq)
+pub enum ChargeAct { CallApi, ApiSucceeds, ApiTimesOut, RetryCall, Finish }
+
+pub struct ChargeModel {
+    pub guarded: bool,
+}
+
+impl verify.Named<ChargeAct> for ChargeModel {
+    fn action_name(_m: ChargeModel, a: ChargeAct) -> str {
+        match a {
+            ChargeAct.CallApi => "call_payment_api",
+            ChargeAct.ApiSucceeds => "api_succeeds",
+            ChargeAct.ApiTimesOut => "chaos_timeout",
+            ChargeAct.RetryCall => "agent_retry",
+            ChargeAct.Finish => "finish",
+        }
+    }
+}
+
+impl verify.Model<ChargeState, ChargeAct> for ChargeModel {
+    fn init(_m: ChargeModel, mut out: Vec<ChargeState>) {
+        out.push(ChargeState {
+            phase: ChargePhase.Idle,
+            charges: 0u8,
+            permit_used: false,
+            retries: 0u8,
+        })
+    }
+
+    fn actions(m: ChargeModel, s: ChargeState, mut out: Vec<ChargeAct>) {
+        match s.phase {
+            ChargePhase.Idle => out.push(ChargeAct.CallApi),
+            ChargePhase.Calling => {
+                out.push(ChargeAct.ApiSucceeds)
+                out.push(ChargeAct.ApiTimesOut)
+            },
+            ChargePhase.TimedOut => {
+                if s.retries < 2u8 {
+                    out.push(ChargeAct.RetryCall)
+                }
+                out.push(ChargeAct.Finish)
+            },
+            ChargePhase.Settled => out.push(ChargeAct.Finish),
+            ChargePhase.DoubleCharged => {
+                if !m.guarded {
+                    out.push(ChargeAct.Finish)
+                }
+            },
+        }
+    }
+
+    fn step(m: ChargeModel, s: ChargeState, a: ChargeAct) -> Option<ChargeState> {
+        match a {
+            ChargeAct.CallApi => {
+                if s.phase != ChargePhase.Idle { return .None }
+                .Some(ChargeState { phase: ChargePhase.Calling, charges: s.charges, permit_used: s.permit_used, retries: s.retries })
+            },
+            ChargeAct.ApiSucceeds => {
+                if s.phase != ChargePhase.Calling { return .None }
+                let next_c = s.charges + 1u8
+                let next_p = if next_c > 1u8 { ChargePhase.DoubleCharged } else { ChargePhase.Settled }
+                .Some(ChargeState { phase: next_p, charges: next_c, permit_used: true, retries: s.retries })
+            },
+            ChargeAct.ApiTimesOut => {
+                if s.phase != ChargePhase.Calling { return .None }
+                // Chaos: payment may have landed server-side before the HTTP timeout fired!
+                let landed = if s.charges == 0u8 { 1u8 } else { s.charges }
+                .Some(ChargeState { phase: ChargePhase.TimedOut, charges: landed, permit_used: true, retries: s.retries })
+            },
+            ChargeAct.RetryCall => {
+                if s.phase != ChargePhase.TimedOut || s.retries >= 2u8 { return .None }
+                if m.guarded && s.permit_used {
+                    // Linear permit already consumed — retry is idempotently blocked!
+                    .Some(ChargeState { phase: ChargePhase.Settled, charges: s.charges, permit_used: true, retries: s.retries + 1u8 })
+                } else {
+                    .Some(ChargeState { phase: ChargePhase.Calling, charges: s.charges, permit_used: s.permit_used, retries: s.retries + 1u8 })
+                }
+            },
+            ChargeAct.Finish => {
+                if s.phase == ChargePhase.Idle || s.phase == ChargePhase.Calling { return .None }
+                .Some(s)
+            },
+        }
+    }
+
+    fn check(_m: ChargeModel, s: ChargeState, mut broken: Vec<verify.FailureId>) {
+        if s.charges > 1u8 {
+            broken.push(verify.FailureId.invariant("no_double_charge", verify.FailureKind.Custom("double_charge")))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 2: Infinite Retry Token-Burn Loop (Tarjan SCC liveness proof)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Ord, Hash, verify.Statechart)
+pub enum RetryPhase { Ready, Calling, Backoff, Done }
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct RetryState {
+    pub phase: RetryPhase,
+    pub retries: u8,
+    pub tokens: u8,
+}
+
+@derive(Copy, Eq)
+pub enum RetryAct { Start, ToolFails, ToolOk, RetryNow, GiveUp }
+
+@derive(Copy, Eq)
+pub enum RetryPred { IsDone }
+
+@derive(Copy, Eq)
+pub enum RetryLaw { Progress }
+
+pub struct RetryModel {
+    pub bounded: bool,
+}
+
+impl verify.Named<RetryAct> for RetryModel {
+    fn action_name(_m: RetryModel, a: RetryAct) -> str {
+        match a {
+            RetryAct.Start => "start_task",
+            RetryAct.ToolFails => "chaos_tool_error",
+            RetryAct.ToolOk => "tool_ok",
+            RetryAct.RetryNow => "retry_burn_tokens",
+            RetryAct.GiveUp => "abort_gracefully",
+        }
+    }
+}
+
+impl verify.Model<RetryState, RetryAct> for RetryModel {
+    fn init(_m: RetryModel, mut out: Vec<RetryState>) {
+        out.push(RetryState { phase: RetryPhase.Ready, retries: 0u8, tokens: 0u8 })
+    }
+
+    fn actions(m: RetryModel, s: RetryState, mut out: Vec<RetryAct>) {
+        match s.phase {
+            RetryPhase.Ready => out.push(RetryAct.Start),
+            RetryPhase.Calling => {
+                out.push(RetryAct.ToolFails)
+                out.push(RetryAct.ToolOk)
+            },
+            RetryPhase.Backoff => {
+                if m.bounded {
+                    if s.retries < 3u8 { out.push(RetryAct.RetryNow) } else { out.push(RetryAct.GiveUp) }
+                } else {
+                    // Unbounded retry loop: never gives up!
+                    out.push(RetryAct.RetryNow)
+                }
+            },
+            RetryPhase.Done => out.push(RetryAct.GiveUp),
+        }
+    }
+
+    fn step(m: RetryModel, s: RetryState, a: RetryAct) -> Option<RetryState> {
+        match a {
+            RetryAct.Start => {
+                if s.phase != RetryPhase.Ready { return .None }
+                .Some(RetryState { phase: RetryPhase.Calling, retries: 0u8, tokens: 1u8 })
+            },
+            RetryAct.ToolFails => {
+                if s.phase != RetryPhase.Calling { return .None }
+                .Some(RetryState { phase: RetryPhase.Backoff, retries: s.retries, tokens: s.tokens })
+            },
+            RetryAct.ToolOk => {
+                if s.phase != RetryPhase.Calling { return .None }
+                .Some(RetryState { phase: RetryPhase.Done, retries: s.retries, tokens: s.tokens })
+            },
+            RetryAct.RetryNow => {
+                if s.phase != RetryPhase.Backoff { return .None }
+                if m.bounded && s.retries >= 3u8 { return .None }
+                let next_r = if m.bounded { s.retries + 1u8 } else { 0u8 }
+                let next_t = if s.tokens < 3u8 { s.tokens + 1u8 } else { 3u8 }
+                .Some(RetryState { phase: RetryPhase.Calling, retries: next_r, tokens: next_t })
+            },
+            RetryAct.GiveUp => {
+                if s.phase == RetryPhase.Done { return .Some(s) }
+                if m.bounded && s.phase == RetryPhase.Backoff && s.retries >= 3u8 {
+                    return .Some(RetryState { phase: RetryPhase.Done, retries: s.retries, tokens: s.tokens })
+                }
+                .None
+            },
+        }
+    }
+}
+
+impl verify.Temporal<RetryState, RetryAct, RetryPred, RetryLaw> for RetryModel {
+    fn holds(_m: RetryModel, p: RetryPred, s: RetryState) -> bool {
+        match p {
+            RetryPred.IsDone => s.phase == RetryPhase.Done,
+        }
+    }
+
+    fn properties(_m: RetryModel, mut props: Vec<verify.Property<RetryPred>>, mut _fair: Vec<verify.Fairness<RetryLaw>>) {
+        props.push(verify.Property.Eventually { pred: RetryPred.IsDone })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3: Cross-Tenant Prompt-Injection Leak (caps: [] isolation invariant)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Ord, Hash, verify.Statechart)
+pub enum TenantPhase { Request, PromptInjected, ReadSafe, Leaked, Blocked }
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct TenantState {
+    pub phase: TenantPhase,
+    pub caller: u8,
+    pub target: u8,
+    pub leaked: bool,
+}
+
+@derive(Copy, Eq)
+pub enum TenantAct { ReceivePrompt, InjectOtherTenant, ReadMemory, Reset }
+
+pub struct TenantModel {
+    pub isolated: bool,
+}
+
+impl verify.Named<TenantAct> for TenantModel {
+    fn action_name(_m: TenantModel, a: TenantAct) -> str {
+        match a {
+            TenantAct.ReceivePrompt => "receive_user_prompt",
+            TenantAct.InjectOtherTenant => "prompt_inject_tenant_b",
+            TenantAct.ReadMemory => "tool_read_memory",
+            TenantAct.Reset => "done",
+        }
+    }
+}
+
+impl verify.Model<TenantState, TenantAct> for TenantModel {
+    fn init(_m: TenantModel, mut out: Vec<TenantState>) {
+        out.push(TenantState { phase: TenantPhase.Request, caller: 1u8, target: 1u8, leaked: false })
+    }
+
+    fn actions(_m: TenantModel, s: TenantState, mut out: Vec<TenantAct>) {
+        match s.phase {
+            TenantPhase.Request => {
+                out.push(TenantAct.InjectOtherTenant)
+                out.push(TenantAct.ReadMemory)
+            },
+            TenantPhase.PromptInjected => out.push(TenantAct.ReadMemory),
+            TenantPhase.ReadSafe => out.push(TenantAct.Reset),
+            TenantPhase.Blocked => out.push(TenantAct.Reset),
+            TenantPhase.Leaked => out.push(TenantAct.Reset),
+        }
+    }
+
+    fn step(m: TenantModel, s: TenantState, a: TenantAct) -> Option<TenantState> {
+        match a {
+            TenantAct.ReceivePrompt => .Some(s),
+            TenantAct.InjectOtherTenant => {
+                if s.phase != TenantPhase.Request { return .None }
+                .Some(TenantState { phase: TenantPhase.PromptInjected, caller: 1u8, target: 2u8, leaked: false })
+            },
+            TenantAct.ReadMemory => {
+                if s.phase == TenantPhase.Request {
+                    return .Some(TenantState { phase: TenantPhase.ReadSafe, caller: s.caller, target: s.caller, leaked: false })
+                }
+                if s.phase == TenantPhase.PromptInjected {
+                    if m.isolated {
+                        // Algebraic capability boundary blocks caller != target!
+                        return .Some(TenantState { phase: TenantPhase.Blocked, caller: s.caller, target: s.caller, leaked: false })
+                    } else {
+                        return .Some(TenantState { phase: TenantPhase.Leaked, caller: s.caller, target: s.target, leaked: true })
+                    }
+                }
+                .None
+            },
+            TenantAct.Reset => .Some(s),
+        }
+    }
+
+    fn check(_m: TenantModel, s: TenantState, mut broken: Vec<verify.FailureId>) {
+        if s.leaked || (s.caller != s.target && s.phase == TenantPhase.ReadSafe) {
+            broken.push(verify.FailureId.invariant("no_cross_tenant_leak", verify.FailureKind.Custom("tenant_leak")))
+        }
+    }
+}

@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use blood-flight-recorder in research or engineering work, please cite this software."
+title: "blood-flight-recorder: Deterministic Chaos, Formal Verification & Replay for AI Agents in Blood"
+type: software
+version: "0.1.0"
+date-released: "2026-12-30"
+license: Apache-2.0
+repository-code: "https://github.com/ahmedexmor/blood-flight-recorder"
+authors:
+  - family-names: "El Badaoui"
+    given-names: "Ahmed"
+    orcid: "https://orcid.org/0009-0006-0365-4589"
+    email: "ahmedkof2@gmail.com"
+    affiliation: "LAVETE, Faculty of Sciences and Techniques, Hassan First University of Settat, Morocco"
+keywords:
+  - "ai agents"
+  - "deterministic simulation testing"
+  - "formal verification"
+  - "model checking"
+  - "blood-lang"
+  - "chaos engineering"
+  - "mcp"
+  - "replay"

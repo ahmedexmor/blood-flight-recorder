@@ -1,0 +1,246 @@
+namespace blood_flight_recorder
+
+priv fn json_esc(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn proof_verdict_str<A>(p: verify.Proof<A>) -> str {
+    match p {
+        verify.Proof.Proved { .. } => "PROVED",
+        verify.Proof.Bounded { .. } => "BOUNDED",
+        verify.Proof.Sampled { .. } => "SAMPLED",
+        verify.Proof.Violated { .. } => "VIOLATED",
+        verify.Proof.Unknown { .. } => "UNKNOWN",
+    }
+}
+
+priv fn proof_detail_str<A>(p: verify.Proof<A>) -> str {
+    match p {
+        verify.Proof.Proved { stats } => match stats {
+            verify.ProofStats.Graph { states, edges, depth, sccs, .. } => "Exhaustively proved across $states states, $edges edges, depth $depth, $sccs SCCs.",
+            verify.ProofStats.Linear { calls, configs, .. } => "Linearizable across $calls calls ($configs configs).",
+        },
+        verify.Proof.Bounded { states, edges, depth, .. } => "Bounded at $states states, $edges edges, depth $depth.",
+        verify.Proof.Sampled { accepted, rejected, .. } => "Sampled $accepted accepted / $rejected rejected.",
+        verify.Proof.Violated { detail, .. } => detail.clone(),
+        verify.Proof.Unknown { detail, .. } => detail.clone(),
+    }
+}
+
+priv fn proof_states<A>(p: verify.Proof<A>) -> u64 {
+    match p {
+        verify.Proof.Proved { stats } => match stats {
+            verify.ProofStats.Graph { states, .. } => states,
+            verify.ProofStats.Linear { configs, .. } => configs,
+        },
+        verify.Proof.Bounded { states, .. } => states,
+        verify.Proof.Sampled { accepted, .. } => accepted,
+        verify.Proof.Violated { .. } => 0u64,
+        verify.Proof.Unknown { .. } => 0u64,
+    }
+}
+
+priv fn proof_edges<A>(p: verify.Proof<A>) -> u64 {
+    match p {
+        verify.Proof.Proved { stats } => match stats {
+            verify.ProofStats.Graph { edges, .. } => edges,
+            verify.ProofStats.Linear { calls, .. } => calls,
+        },
+        verify.Proof.Bounded { edges, .. } => edges,
+        verify.Proof.Sampled { .. } => 0u64,
+        verify.Proof.Violated { .. } => 0u64,
+        verify.Proof.Unknown { .. } => 0u64,
+    }
+}
+
+priv fn break_status_str(v: verify.BreakVerdict) -> str {
+    match v {
+        verify.BreakVerdict.Caught { .. } => "CAUGHT",
+        verify.BreakVerdict.WrongFailure { .. } => "WRONG_FAILURE",
+        verify.BreakVerdict.Survived { .. } => "SURVIVED",
+    }
+}
+
+/// Real `bt1_` deterministic replay token built by Blood std.tape.
+priv fn make_scenario_token(suite: str, seed: u64, guard_on: bool) -> str {
+    let draws: Vec<u64> = if guard_on { [1u64, 0u64, 1u64] } else { [1u64, 2u64, 0u64, 1u64] }
+    std.tape.replay_token(suite, seed, draws)
+}
+
+/// Run Scenario 1: Double-Charge on Tool Timeout.
+pub fn run_double_charge(guarded: bool) -> str {
+    let permit = ChargePermit { tx_id: 4201u64 }
+    let consumed_tx = consume_permit(move permit)
+
+    let m = ChargeModel { guarded: guarded }
+    let spec = verify.spec<ChargeModel, ChargeState, ChargeAct>(move m)
+    let opts = verify.ExploreOptions {
+        name: if guarded { "double_charge_guarded" } else { "double_charge_unguarded" },
+        max_states: .Some(256u64),
+        max_depth: .Some(16u64),
+        deadlock: false,
+    }
+    let explored = verify.Spec.try_explore<ChargeModel, ChargeState, ChargeAct, verify.Exact<ChargeModel, ChargeState>>(spec, opts)
+    let verdict = proof_verdict_str(explored.verdict)
+    let detail = proof_detail_str(explored.verdict)
+    let states = proof_states(explored.verdict)
+    let edges = proof_edges(explored.verdict)
+
+    // Mutation gate: prove the verifier catches the unguarded mutant.
+    let mutant_m = ChargeModel { guarded: false }
+    let mutant_spec = verify.spec<ChargeModel, ChargeState, ChargeAct>(move mutant_m)
+    let mutant_ex = verify.Spec.try_explore<ChargeModel, ChargeState, ChargeAct, verify.Exact<ChargeModel, ChargeState>>(
+        mutant_spec,
+        verify.ExploreOptions { name: "mutant_unguarded_charge", max_states: .Some(256u64), max_depth: .Some(16u64), deadlock: false },
+    )
+    let brk = verify.breaks("unguarded_double_charge", mutant_ex.verdict, verify.BreakOptions { op: .None, kind: .None })
+    let mut_status = break_status_str(brk)
+    let chart = verify.render_enum_statechart<ChargePhase>("Double-Charge on Tool Timeout")
+    let token = make_scenario_token("double_charge", if guarded { 101u64 } else { 202u64 }, guarded)
+
+    "{\"scenario\":\"double_charge\",\"title\":\"Double-Charge on Tool Timeout\",\"superpower\":\"linear ChargePermit + pkg/verify BFS\",\"guard\":$guarded,\"verdict\":\"$verdict\",\"detail\":\"${json_esc(detail)}\",\"states\":$states,\"edges\":$edges,\"linear_tx_id\":$consumed_tx,\"mutation_gate\":\"$mut_status\",\"replay_token\":\"${json_esc(token)}\",\"mermaid\":\"${json_esc(chart)}\"}"
+}
+
+/// Run Scenario 2: Infinite Retry Token-Burn Loop (Tarjan SCC liveness).
+pub fn run_retry_loop(bounded: bool) -> str {
+    let m = RetryModel { bounded: bounded }
+    let spec = verify.spec<RetryModel, RetryState, RetryAct>(move m)
+    let opts = verify.ExploreOptions {
+        name: if bounded { "retry_loop_bounded" } else { "retry_loop_unbounded" },
+        max_states: .Some(256u64),
+        max_depth: .Some(16u64),
+        deadlock: false,
+    }
+    let space = verify.Spec.try_explore<RetryModel, RetryState, RetryAct, verify.Exact<RetryModel, RetryState>>(spec, opts)
+    let live_opts = verify.LivenessOptions { name: "eventually_done" }
+    let live_proof = verify.Spec.try_liveness<RetryModel, RetryState, RetryAct, RetryPred, RetryLaw, verify.Exact<RetryModel, RetryState>>(
+        spec,
+        space.space,
+        live_opts,
+    )
+    let verdict = proof_verdict_str(live_proof)
+    let detail = proof_detail_str(live_proof)
+    let states = proof_states(live_proof)
+    let edges = proof_edges(live_proof)
+
+    // Mutation gate: unbounded retry MUST fail Tarjan SCC liveness!
+    let mut_m = RetryModel { bounded: false }
+    let mut_spec = verify.spec<RetryModel, RetryState, RetryAct>(move mut_m)
+    let mut_ex = verify.Spec.try_explore<RetryModel, RetryState, RetryAct, verify.Exact<RetryModel, RetryState>>(
+        mut_spec,
+        verify.ExploreOptions { name: "mutant_unbounded_retry", max_states: .Some(256u64), max_depth: .Some(16u64), deadlock: false },
+    )
+    let mut_live = verify.Spec.try_liveness<RetryModel, RetryState, RetryAct, RetryPred, RetryLaw, verify.Exact<RetryModel, RetryState>>(
+        mut_spec,
+        mut_ex.space,
+        verify.LivenessOptions { name: "mutant_eventually_done" },
+    )
+    let brk = verify.breaks("unbounded_retry_loop", mut_live, verify.BreakOptions { op: .None, kind: .None })
+    let mut_status = break_status_str(brk)
+    let chart = verify.render_enum_statechart<RetryPhase>("Infinite Retry Token-Burn Loop")
+    let token = make_scenario_token("retry_loop", if bounded { 303u64 } else { 404u64 }, bounded)
+
+    "{\"scenario\":\"retry_loop\",\"title\":\"Infinite Retry Token-Burn Loop\",\"superpower\":\"pkg/verify Tarjan SCC liveness (<>Done)\",\"guard\":$bounded,\"verdict\":\"$verdict\",\"detail\":\"${json_esc(detail)}\",\"states\":$states,\"edges\":$edges,\"mutation_gate\":\"$mut_status\",\"replay_token\":\"${json_esc(token)}\",\"mermaid\":\"${json_esc(chart)}\"}"
+}
+
+/// Run Scenario 3: Cross-Tenant Prompt-Injection Leak.
+pub fn run_tenant_leak(isolated: bool) -> str {
+    let m = TenantModel { isolated: isolated }
+    let spec = verify.spec<TenantModel, TenantState, TenantAct>(move m)
+    let opts = verify.ExploreOptions {
+        name: if isolated { "tenant_leak_isolated" } else { "tenant_leak_exposed" },
+        max_states: .Some(256u64),
+        max_depth: .Some(16u64),
+        deadlock: false,
+    }
+    let explored = verify.Spec.try_explore<TenantModel, TenantState, TenantAct, verify.Exact<TenantModel, TenantState>>(spec, opts)
+    let verdict = proof_verdict_str(explored.verdict)
+    let detail = proof_detail_str(explored.verdict)
+    let states = proof_states(explored.verdict)
+    let edges = proof_edges(explored.verdict)
+
+    // Mutation gate: removing isolation MUST violate invariant!
+    let mut_m = TenantModel { isolated: false }
+    let mut_spec = verify.spec<TenantModel, TenantState, TenantAct>(move mut_m)
+    let mut_ex = verify.Spec.try_explore<TenantModel, TenantState, TenantAct, verify.Exact<TenantModel, TenantState>>(
+        mut_spec,
+        verify.ExploreOptions { name: "mutant_exposed_tenant", max_states: .Some(256u64), max_depth: .Some(16u64), deadlock: false },
+    )
+    let brk = verify.breaks("exposed_tenant_injection", mut_ex.verdict, verify.BreakOptions { op: .None, kind: .None })
+    let mut_status = break_status_str(brk)
+    let chart = verify.render_enum_statechart<TenantPhase>("Cross-Tenant Prompt-Injection Leak")
+    let token = make_scenario_token("tenant_leak", if isolated { 505u64 } else { 606u64 }, isolated)
+
+    "{\"scenario\":\"tenant_leak\",\"title\":\"Cross-Tenant Prompt-Injection Leak\",\"superpower\":\"caps: [] algebraic effect boundary\",\"guard\":$isolated,\"verdict\":\"$verdict\",\"detail\":\"${json_esc(detail)}\",\"states\":$states,\"edges\":$edges,\"mutation_gate\":\"$mut_status\",\"replay_token\":\"${json_esc(token)}\",\"mermaid\":\"${json_esc(chart)}\"}"
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let scenario = "all"
+        let guard_on = true
+        let n = args.len()
+        for i in 0..n {
+            if args[i] == "--scenario" && i + 1 < n {
+                scenario = args[i + 1].clone()
+            } else if args[i] == "--guard" && i + 1 < n {
+                guard_on = args[i + 1] != "off"
+            }
+        }
+        let out = if scenario == "double_charge" {
+            run_double_charge(guard_on)
+        } else if scenario == "retry_loop" {
+            run_retry_loop(guard_on)
+        } else if scenario == "tenant_leak" {
+            run_tenant_leak(guard_on)
+        } else {
+            let r1 = run_double_charge(guard_on)
+            let r2 = run_retry_loop(guard_on)
+            let r3 = run_tenant_leak(guard_on)
+            "{\"version\":\"0.1.0\",\"blood\":\"0.0.28\",\"guard\":$guard_on,\"scenarios\":[$r1,$r2,$r3]}"
+        }
+        std.sys.Stdio.write_out("$out\n")?
+    }
+}
+
+test "double charge guarded is PROVED and unguarded is VIOLATED" {
+    let g = run_double_charge(true)
+    let u = run_double_charge(false)
+    assert g.contains("\"verdict\":\"PROVED\"")
+    assert g.contains("\"mutation_gate\":\"CAUGHT\"")
+    assert u.contains("\"verdict\":\"VIOLATED\"")
+}
+
+test "retry loop bounded is PROVED and unbounded is VIOLATED" {
+    let g = run_retry_loop(true)
+    let u = run_retry_loop(false)
+    assert g.contains("\"verdict\":\"PROVED\"")
+    assert g.contains("\"mutation_gate\":\"CAUGHT\"")
+    assert u.contains("\"verdict\":\"VIOLATED\"")
+}
+
+test "tenant leak isolated is PROVED and exposed is VIOLATED" {
+    let g = run_tenant_leak(true)
+    let u = run_tenant_leak(false)
+    assert g.contains("\"verdict\":\"PROVED\"")
+    assert g.contains("\"mutation_gate\":\"CAUGHT\"")
+    assert u.contains("\"verdict\":\"VIOLATED\"")
+}
